@@ -79,6 +79,8 @@ Both shapes need the same core: a signed, append-only, convergent log whose bala
   - `settle-cancel`, partial settlement, multi-line settlement tracking and a settlement TTL.
   - Paged sync and checkpoint-based joining.
   - Balance confirmation between ledgers (`confirm-balance-request` / `confirm-balance-response`).
+  - A published **`state`** of the finalised books, for readers who are not participants.
+  - **Keeper rotation by a majority** of owners and admins, with a voting window and a recovery rule that keeps the ledger moving when the keeper is gone.
 - Clarifications to existing rules:
   - An ack is valid only for the position it signs, and is discarded if that position changes.
   - An adjustment voids its target when the adjustment is **confirmed**, not when it is received.
@@ -562,11 +564,14 @@ If an entry is invalid, the keeper MUST NOT countersign it. It sends `reject` wi
 - An agent that observes this MUST stop accepting new entries, respond with `problem-report(chain-diverged)` carrying both signed values as evidence, and treat the ledger as read-only until the participants reconcile. A reconciliation is normally a `keeper.rotate` followed by a manual review.
 
 ### Keeper rotation
-`keeper.rotate` (see [Books entry types](#books-entry-types)) changes the keeper.
+`keeper.rotate` (see [Books entry types](#books-entry-types)) changes the keeper. It takes effect for all positions after it. No single participant other than the keeper can move the keeper role.
 
-- It is normally finalised by the current keeper, and takes effect for all positions after it.
-- If the current keeper is unavailable, a `keeper.rotate` entry becomes final when it holds countersignatures over its `chain_hash` from more than half of the participants holding the `admin` or `owner` role at that position. Its position MUST be the entry immediately after the current final head.
-- This recovery path is exceptional. If the previous keeper concurrently finalised a different entry at that position, the ledger has diverged and the participants MUST reconcile manually.
+- **Handover.** A `keeper.rotate` created by the current keeper is finalised by the keeper's own countersignature, like any other entry.
+- **Proposal.** A `keeper.rotate` created by any other `owner` or `admin` is a proposal. It becomes final only when it holds countersignatures over its `chain_hash` from a **strict majority** of the participants holding `owner` or `admin` at its position. The current keeper counts as one of them if it holds either role. The keeper MUST NOT finalise a proposal with its countersignature alone.
+- **Voting.** Owners and admins vote by countersigning the proposal's position with an `ack` message. The keeper does not countersign entries after an open proposal while the vote is open. A proposal that has not reached the majority within 24 hours of its `timestamp` is refused by the keeper with `reject(not-authorized)`, and the ledger continues.
+- **Recovery.** When the keeper is unavailable, the same majority finalises a proposal. Its majority countersignature commits every earlier position exactly as a keeper countersignature does: pending entries before it that the previous keeper never countersigned are refused, so the ledger does not stall behind them. The new keeper then reviews every later pending entry.
+- A `keeper.rotate` MUST name a participant holding `owner` or `admin` who is not already the keeper.
+- If the previous keeper concurrently finalised a different entry at the proposal's position, the ledger has diverged and the participants MUST reconcile manually.
 
 ### Approvals
 Approvals implement maker-checker control and are independent of finality.
@@ -1104,7 +1109,7 @@ In the books profile, the roles in `participants` (as modified by `member.*` ent
 - At least one `owner` MUST remain. A `member.*` entry that would leave none is invalid.
 - Only an `owner` may grant the `owner` role, revoke it, or remove an owner.
 - The keeper cannot be removed, and cannot lose both `owner` and `admin`, while it is the keeper. Rotate the keeper first.
-- A `keeper.rotate` MUST name a current participant holding `owner` or `admin`.
+- A `keeper.rotate` MUST name a current participant holding `owner` or `admin`, other than the current keeper. One not created by the current keeper needs a majority of owners and admins (see [Keeper rotation](#keeper-rotation)).
 
 **Sharing a books ledger.** Adding a participant takes two steps:
 
@@ -1339,6 +1344,8 @@ For offline tolerance, agents can request missing entries.
 
 Responders SHOULD keep each response within the transport's message size limits and MUST honour `limit` when it is given.
 
+**Published state (books).** A keeper MAY publish the ledger's finalised region with a `state` message, for readers who are not participants, such as someone given a read-only link by the ledger's transport. See [state](#state). A reader verifies it completely and holds the result as a read-only copy. It never posts, never sees pending entries, and replaces its copy only with a later published head.
+
 ---
 
 ## Interoperation Between Ledgers
@@ -1412,6 +1419,7 @@ All messages use the namespace: `https://didcomm.org/ledger/1.0/<message-name>`
 | `settle-cancel` | Cancel unconfirmed settlement lines | expense |
 | `sync-request` | Request entries | both |
 | `sync-response` | Return entries | both |
+| `state` | Publish the finalised books for readers who are not participants | books |
 | `close` | Propose closing | both |
 | `close-ack` | Agree or deny closing | both |
 | `confirm-balance-request` | Ask a counterparty to confirm a balance | books |
@@ -2078,6 +2086,59 @@ Message Type URI: `https://didcomm.org/ledger/1.0/sync-response`
 2. The requester validates hash chain continuity, every creator signature, and every relayed ack and approval. It keeps only acks that verify over the entry's position after merging.
 3. The requester stores each entry, and adopts terminal statuses it can verify: `voided` by a confirmed adjustment, `disputed` or `rejected` by a signed `reject`.
 4. If `more` is `true`, the requester continues with a new `sync-request` carrying the same anchor and `after_seq` set to the last sequence received.
+
+---
+
+### state
+
+Publish the books' finalised region, signed by the keeper, for readers who are not participants.
+
+Message Type URI: `https://didcomm.org/ledger/1.0/state`
+
+```json
+{
+  "type": "https://didcomm.org/ledger/1.0/state",
+  "id": "state-c3d4e5",
+  "thid": "create-a1b2c3",
+  "to": [],
+  "from": "did:example:keeper",
+  "body": {
+    "ledger_id": "ldg_7f9a2b...",
+    "ledger": { "...": "the LedgerDescriptor" },
+    "entries": [
+      { "...": "entry at seq 1" },
+      { "...": "entry at seq 12" }
+    ],
+    "final_seq": 12,
+    "final_hash": "base64url(...)",
+    "descriptor_hash": "base64url(SHA-256(JCS(ledger)))",
+    "published_at": 1790000000000,
+    "signature": "<DID-JWS>"
+  }
+}
+```
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `ledger_id` | string | Yes | The ledger |
+| `ledger` | LedgerDescriptor | Yes | The descriptor, unchanged from creation |
+| `entries` | array | Yes | Every entry from `seq` 1 through `final_seq`, with creator signatures, `ack_signatures` and `approvals` |
+| `final_seq` | number | Yes | The finalised head being published |
+| `final_hash` | string | Yes | `chain_hash` at `final_seq` |
+| `descriptor_hash` | string | Yes | Base64url SHA-256 of the JCS-canonical `ledger` |
+| `published_at` | number | No | When it was published (milliseconds) |
+| `signature` | string | Yes | The keeper's DID-JWS over `state:<ledger_id>:<descriptor_hash>:<final_seq>:<final_hash>` |
+
+`to` MAY be empty: the message is meant for every reader of the transport that carries it. Readers still verify it in full.
+
+**Processing:**
+1. A participant already holding the ledger ignores the message.
+2. The reader recomputes `descriptor_hash` from `ledger` and verifies `signature` with `from`'s key.
+3. The reader validates hash-chain continuity from `seq` 1, every creator signature, and every ack and approval, keeping only acks that verify over the entry's own position.
+4. The reader recomputes every entry's status from those signatures with the finality rules, never from statuses in the message. The recomputed final head MUST be `final_seq` with `final_hash`, and `from` MUST be the keeper in effect at that head. Otherwise the message is refused.
+5. The reader stores the result as a read-only copy, replacing an earlier copy only when `final_seq` is greater.
+
+The keeper SHOULD publish again whenever the final head advances, and MAY batch publications. A published state reveals the finalised books to anyone who can read it, so publishing is a sharing decision made through the transport's access controls.
 
 ---
 
